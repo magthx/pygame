@@ -23,6 +23,7 @@ PLAYER_SPEED = 20
 PLAYER_SIZE = (50, 50)
 PLAYER_START_POSITION = (100, 100)
 PLAYER_SPRITE_PATH = "assets/verity.png"
+PLAYER2_SPRITE_PATH = "assets/pac_man_exe.png"  # Ruta del sprite del segundo jugador
 
 MENU_BACKGROUND_COLOR = COLOR_CHARCOAL
 BUTTON_COLOR = COLOR_BUTTON_GRAY
