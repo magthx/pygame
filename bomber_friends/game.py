@@ -8,15 +8,16 @@ from arena import Arena
 from bomb import Bomb
 from characters import CHARACTERS
 from direction import Direction
+from effects import Effects
+from endscreen import EndScreen
 from enemy import Enemy
 from explosion import Explosion
+from menus import Menu, MenuScreens
 from player import Player, draw_character
 from powerup import BOMB as POWERUP_BOMB, FIRE as POWERUP_FIRE, SPEED as POWERUP_SPEED, PowerUp
 from settings import (
-    COLOR_GAMEOVER,
     COLOR_HUD_BG,
     COLOR_TEXT,
-    COLOR_VICTORY,
     HUD_HEIGHT,
     POWERUP_BOMB_MAX,
     POWERUP_DROP_CHANCE,
@@ -27,6 +28,7 @@ from settings import (
     SCREEN_WIDTH,
 )
 
+TITLE = "title"
 CHOOSING_PLAYER_ONE_CHARACTER = "choosing_player_one_character"
 CHOOSING_PLAYER_TWO_CHARACTER = "choosing_player_two_character"
 PLAYING = "playing"
@@ -37,15 +39,17 @@ FONTS_DIR = Path(__file__).parent / "assets" / "fonts"
 
 
 class Game:
-    def __init__(self, voice_input, sound_bank):
+    def __init__(self, voice_input, sound_bank, toggle_fullscreen=None, is_fullscreen=None):
         self.voice_input = voice_input
+        self._toggle_fullscreen_callback = toggle_fullscreen
+        self._is_fullscreen = is_fullscreen or (lambda: False)
         self.sound_bank = sound_bank
         self.font = pygame.font.Font(FONTS_DIR / "VT323-Regular.ttf", 26)
         self.title_font = pygame.font.Font(FONTS_DIR / "PressStart2P-Regular.ttf", 22)
 
         self.player_one_character_index = 0
         self.player_two_character_index = 1
-        self.state = CHOOSING_PLAYER_ONE_CHARACTER
+        self.state = TITLE
         self.arena = None
         self.player_one = None
         self.player_two = None
@@ -54,9 +58,36 @@ class Game:
         self.explosions = []
         self.powerups = []
         self.winning_player = None
+        self.effects = None
+        self.dead_players = set()
+        self.end_screen = EndScreen()
+        self.menu_screens = MenuScreens()
+        self.menu_age = 0.0
+        fullscreen_label = lambda: f"PANTALLA COMPLETA: {'SI' if self._is_fullscreen() else 'NO'}"
+        self.title_menu = Menu([
+            ("JUGAR", self._go_to_character_select),
+            (fullscreen_label, self._toggle_fullscreen),
+            ("SALIR", self._quit),
+        ])
+        self.pause_menu = Menu([
+            ("CONTINUAR", self._toggle_pause),
+            ("REINICIAR PARTIDA", self.reset),
+            ("CAMBIAR PERSONAJES", self._go_to_character_select),
+            (fullscreen_label, self._toggle_fullscreen),
+            ("MENU PRINCIPAL", self._go_to_title),
+        ])
+        self.wins = [0, 0]
+        self.match_seconds = 0.0
+        self.game_over_age = 0.0
+        self.enemies_defeated = 0
 
     def start_game(self):
         self.arena = Arena()
+        self.effects = Effects(self.arena)
+        self.dead_players = set()
+        self.match_seconds = 0.0
+        self.game_over_age = 0.0
+        self.enemies_defeated = 0
 
         player_one_character = CHARACTERS[self.player_one_character_index]
         player_two_character = CHARACTERS[self.player_two_character_index]
@@ -77,6 +108,13 @@ class Game:
         if event.type != pygame.KEYDOWN:
             return
 
+        if self.state == TITLE:
+            self._handle_menu_key(self.title_menu, event.key)
+            return
+        if self.state == PAUSED and event.key != pygame.K_ESCAPE:
+            self._handle_menu_key(self.pause_menu, event.key)
+            return
+
         if self.state == CHOOSING_PLAYER_ONE_CHARACTER:
             self._handle_player_one_character_choice(event)
             return
@@ -87,7 +125,7 @@ class Game:
         if event.key == pygame.K_r:
             self.reset()
         elif event.key == pygame.K_c:
-            self.state = CHOOSING_PLAYER_ONE_CHARACTER
+            self._go_to_character_select()
         elif event.key == pygame.K_ESCAPE:
             self._toggle_pause()
         elif event.key == pygame.K_SPACE and self.state == PLAYING:
@@ -95,17 +133,46 @@ class Game:
         elif event.key == pygame.K_RETURN and self.state == PLAYING:
             self._place_bomb(self.player_two, owner=2)
 
+    def _handle_menu_key(self, menu, key):
+        result = menu.handle_key(key)
+        if result == "move":
+            self.sound_bank.play(self.sound_bank.menu_move)
+        elif result == "select":
+            self.sound_bank.play(self.sound_bank.menu_select)
+
+    def _go_to_character_select(self):
+        self.wins = [0, 0]
+        self.state = CHOOSING_PLAYER_ONE_CHARACTER
+
+    def _go_to_title(self):
+        self.wins = [0, 0]
+        self.title_menu.selected = 0
+        self.state = TITLE
+
+    def _toggle_fullscreen(self):
+        if self._toggle_fullscreen_callback:
+            self._toggle_fullscreen_callback()
+
+    @staticmethod
+    def _quit():
+        pygame.event.post(pygame.event.Event(pygame.QUIT))
+
     def _toggle_pause(self):
         if self.state == PLAYING:
             self.state = PAUSED
+            self.pause_menu.selected = 0
+            self.sound_bank.play(self.sound_bank.pause_in)
         elif self.state == PAUSED:
             self.state = PLAYING
+            self.sound_bank.play(self.sound_bank.pause_out)
 
     def _handle_player_one_character_choice(self, event):
         if event.key == pygame.K_a:
             self.player_one_character_index = (self.player_one_character_index - 1) % len(CHARACTERS)
         elif event.key == pygame.K_d:
             self.player_one_character_index = (self.player_one_character_index + 1) % len(CHARACTERS)
+        elif event.key == pygame.K_ESCAPE:
+            self._go_to_title()
         elif event.key == pygame.K_SPACE:
             if self.player_two_character_index == self.player_one_character_index:
                 self.player_two_character_index = self._next_index_not_taken_by_player_one(
@@ -150,8 +217,15 @@ class Game:
             self.sound_bank.play(self.sound_bank.bomb_place)
 
     def update(self, elapsed_seconds):
+        self.menu_age += elapsed_seconds
+        self.sound_bank.update_music(elapsed_seconds, ducked=self.state in (PAUSED, GAME_OVER))
+        if self.effects is not None and self.state != PAUSED:
+            self.effects.update(elapsed_seconds)
+        if self.state == GAME_OVER:
+            self.game_over_age += elapsed_seconds
         if self.state != PLAYING:
             return
+        self.match_seconds += elapsed_seconds
 
         bomb_cells = {(bomb.col, bomb.row) for bomb in self.bombs}
 
@@ -189,8 +263,16 @@ class Game:
         self.bombs = bombs_still_ticking
 
     def _apply_explosion_effects(self, explosion):
-        self.enemies = [enemy for enemy in self.enemies if not explosion.hits(enemy)]
+        killed_enemies = [enemy for enemy in self.enemies if explosion.hits(enemy)]
+        self.enemies = [enemy for enemy in self.enemies if enemy not in killed_enemies]
+        for enemy in killed_enemies:
+            self.effects.kill_burst(*enemy.get_rect().center)
+        self.enemies_defeated += len(killed_enemies)
+        if killed_enemies:
+            self.sound_bank.play(self.sound_bank.enemy_death)
+        self.effects.explosion(explosion)
         for cell in explosion.destroyed_cells:
+            self.effects.debris(*cell)
             self._maybe_spawn_powerup(cell)
 
     def _maybe_spawn_powerup(self, cell):
@@ -242,7 +324,12 @@ class Game:
         if not player_one_was_hit and not player_two_was_hit:
             return
 
+        for player, was_hit in ((self.player_one, player_one_was_hit), (self.player_two, player_two_was_hit)):
+            if was_hit:
+                self.dead_players.add(player)
+                self.effects.kill_burst(*player.get_rect().center, scale=1.4)
         self.state = GAME_OVER
+        self.sound_bank.play(self.sound_bank.player_death)
         self.sound_bank.play(self.sound_bank.round_over)
         if player_one_was_hit and player_two_was_hit:
             self.winning_player = None
@@ -250,15 +337,22 @@ class Game:
             self.winning_player = 2
         else:
             self.winning_player = 1
+        if self.winning_player is not None:
+            self.wins[self.winning_player - 1] += 1
 
     def draw(self, surface):
         surface.fill((0, 0, 0))
+
+        if self.state == TITLE:
+            self.menu_screens.draw_title(surface, self.menu_age, self.title_menu)
+            return
 
         if self.state in (CHOOSING_PLAYER_ONE_CHARACTER, CHOOSING_PLAYER_TWO_CHARACTER):
             self._draw_character_select(surface)
             return
 
         self.arena.draw(surface, y_offset=HUD_HEIGHT)
+        self.effects.draw_decals(surface, y_offset=HUD_HEIGHT)
 
         for powerup in self.powerups:
             powerup.draw(surface, y_offset=HUD_HEIGHT)
@@ -269,22 +363,23 @@ class Game:
         for enemy in self.enemies:
             enemy.draw(surface, y_offset=HUD_HEIGHT)
 
-        self.player_one.draw(surface, y_offset=HUD_HEIGHT)
-        self.player_two.draw(surface, y_offset=HUD_HEIGHT)
+        for player in (self.player_one, self.player_two):
+            if player not in self.dead_players:
+                player.draw(surface, y_offset=HUD_HEIGHT)
+        self.effects.draw_particles(surface, y_offset=HUD_HEIGHT)
         self._draw_hud(surface)
 
         if self.state == GAME_OVER:
             self._draw_game_over_overlay(surface)
         elif self.state == PAUSED:
-            self._draw_overlay(surface, "Pausa - presiona ESC para continuar", COLOR_TEXT)
+            self.menu_screens.draw_pause(surface, self.menu_age, self.pause_menu)
 
     def _draw_game_over_overlay(self, surface):
-        if self.winning_player is None:
-            message, color = "Empate - presiona R para reiniciar", COLOR_GAMEOVER
-        else:
-            message = f"Jugador {self.winning_player} gana! - presiona R para reiniciar"
-            color = COLOR_VICTORY
-        self._draw_overlay(surface, message, color)
+        winners = [1, 2] if self.winning_player is None else [self.winning_player]
+        self.end_screen.draw(
+            surface, self.game_over_age, winners, (self.player_one.character, self.player_two.character),
+            self.wins, self.match_seconds, self.enemies_defeated,
+        )
 
     def _draw_hud(self, surface):
         pygame.draw.rect(surface, COLOR_HUD_BG, (0, 0, SCREEN_WIDTH, HUD_HEIGHT))
@@ -314,17 +409,8 @@ class Game:
         shared_label = self.font.render(shared_text, True, (190, 190, 190))
         surface.blit(shared_label, shared_label.get_rect(center=(SCREEN_WIDTH // 2, row_two_center_y)))
 
-    def _draw_overlay(self, surface, message, color):
-        overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 160))
-        surface.blit(overlay, (0, 0))
-
-        label = self.font.render(message, True, color)
-        rect = label.get_rect(center=(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2))
-        surface.blit(label, rect)
-
     def _draw_character_select(self, surface):
-        surface.fill((30, 30, 40))
+        self.menu_screens.draw_background(surface, self.menu_age)
 
         is_player_one_turn = self.state == CHOOSING_PLAYER_ONE_CHARACTER
         highlighted_index = self.player_one_character_index if is_player_one_turn else self.player_two_character_index
@@ -365,16 +451,3 @@ class Game:
 
             name_label = self.font.render(character.name + name_suffix, True, name_color)
             surface.blit(name_label, name_label.get_rect(center=(portrait_center_x, row_y + portrait_size // 2 + 26)))
-
-        if is_player_one_turn:
-            hint_text = "J1: A/D para elegir - ESPACIO para confirmar"
-        else:
-            hint_text = "J2: flechas para elegir - ENTER para confirmar"
-        hint_label = self.font.render(hint_text, True, COLOR_TEXT)
-        surface.blit(hint_label, hint_label.get_rect(center=(SCREEN_WIDTH // 2, SCREEN_HEIGHT - 90)))
-
-        controls_text = self.font.render(
-            "En partida: J1 = WASD o voz + ESPACIO   |   J2 = flechas + ENTER",
-            True, (190, 190, 190),
-        )
-        surface.blit(controls_text, controls_text.get_rect(center=(SCREEN_WIDTH // 2, SCREEN_HEIGHT - 60)))

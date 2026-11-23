@@ -1,9 +1,16 @@
 import math
+import os
 import random
 import struct
 
 import pygame
 
+AUDIO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "audio")
+# CC0 tracks from opengameart.org: "Space City", "Synthwave House Loop" (Fupi), "Simple BGM Loop".
+MUSIC_TRACKS = [os.path.join(AUDIO_DIR, f"music_{n}.ogg") for n in (1, 2, 3)]
+MUSIC_VOLUME = 0.18
+MUSIC_DUCK_GAIN = 0.35  # fraction of MUSIC_VOLUME while paused / game over
+MUSIC_FADE_SECONDS = 0.6
 SAMPLE_RATE = 22050
 ATTACK_SECONDS = 0.010
 
@@ -88,6 +95,8 @@ def _explosion_sound(duration, volume=0.45, thump_start_frequency=85, thump_end_
 class SoundBank:
     def __init__(self):
         self.enabled = False
+        self.music_playing = False
+        self._music_gain = 1.0
         try:
             pygame.mixer.quit()
         except Exception:
@@ -104,9 +113,59 @@ class SoundBank:
             self.footstep = _tone_sound(190, 0.05, volume=0.06, wave="sine", decay_curve=2.5)
             self.powerup = _sweep_sound(520, 1050, 0.2, volume=0.22, wave="sine", decay_curve=1.2)
             self.round_over = _sweep_sound(400, 90, 0.6, volume=0.3, wave="sine", decay_curve=1.0)
+            self.player_death = self.enemy_death = self.pause_in = self.pause_out = None
+            self.menu_move = self.menu_select = None
+            # Pro SFX: "512 Retro SFX" by Juhani Junkala (CC0, opengameart.org); synth sounds above stay as fallback.
+            for name, volume in (("bomb_place", 0.5), ("bomb_explode", 0.6), ("powerup", 0.3),
+                                 ("player_death", 0.4), ("enemy_death", 0.4), ("footstep", 0.3),
+                                 ("round_over", 0.35), ("pause_in", 0.15), ("pause_out", 0.15),
+                                 ("menu_move", 0.15), ("menu_select", 0.2)):
+                for extension in (".ogg", ".wav"):
+                    path = os.path.join(AUDIO_DIR, name + extension)
+                    if os.path.exists(path):
+                        sound = pygame.mixer.Sound(path)
+                        sound.set_volume(volume)
+                        setattr(self, name, sound)
+                        break
             self.enabled = True
         except Exception as exc:
             print(f"[sonido] no se pudieron generar los efectos ({exc}); el juego sigue jugable sin audio.")
+        self._start_music()
+
+    def update_music(self, elapsed_seconds, ducked):
+        """Ease music between full volume and a quiet background level (menus/pause), like commercial games."""
+        if not self.music_playing:
+            return
+        if not pygame.mixer.music.get_busy():
+            self._play_next_track()
+        target = MUSIC_DUCK_GAIN if ducked else 1.0
+        step = elapsed_seconds / MUSIC_FADE_SECONDS * (1.0 - MUSIC_DUCK_GAIN)
+        if self._music_gain < target:
+            self._music_gain = min(target, self._music_gain + step)
+        else:
+            self._music_gain = max(target, self._music_gain - step)
+        pygame.mixer.music.set_volume(MUSIC_VOLUME * self._music_gain)
+
+    def _start_music(self):
+        # Shuffled playlist (each track plays once, never the same one twice in a row) so music doesn't feel repetitive.
+        self._last_track = None
+        self._play_next_track(fade_ms=2000)
+
+    def _play_next_track(self, fade_ms=1500):
+        candidates = [path for path in MUSIC_TRACKS if os.path.exists(path) and path != self._last_track]
+        if not candidates:
+            candidates = [path for path in MUSIC_TRACKS if os.path.exists(path)]
+        if not candidates:
+            return
+        self._last_track = random.choice(candidates)
+        try:
+            pygame.mixer.music.load(self._last_track)
+            pygame.mixer.music.set_volume(MUSIC_VOLUME * self._music_gain)
+            pygame.mixer.music.play(fade_ms=fade_ms)
+            self.music_playing = True
+        except Exception as exc:
+            self.music_playing = False
+            print(f"[musica] no se pudo reproducir ({exc}).")
 
     def play(self, sound):
         if self.enabled and sound is not None:
